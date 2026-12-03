@@ -65,6 +65,8 @@ import scipy.ndimage as snd
 import scipy.constants as sc
 
 import threading
+import multiprocessing as _mp
+import concurrent.futures
 from matplotlib import pyplot as plt
 from matplotlib import cm
 import matplotlib
@@ -88,6 +90,66 @@ from aps.wf_suite.absolute_phase.legacy.process_images_executor import (
 from aps.wf_suite.absolute_phase.legacy.WXST_simplified import save_figure, save_figure_1D, save_data
 
 lock = threading.Lock()
+
+
+# ============================================================================
+# [REFSTACK PARALLEL] Parallel reference-stack shifting.
+# The reference stack is built by shifting the single simulated detector image
+# I_simu_whole by each scan position (cubic spline, scipy.ndimage.shift) and
+# cropping to the ROI. Each position is independent, so the shift loop is
+# parallelized across processes. Only this shift step is parallelized; the rest
+# of the pipeline is unchanged. Works on both Linux (fork) and Windows (spawn):
+# the worker and initializer are module-level and picklable, and the large
+# I_simu_whole image is passed to each worker ONCE via the pool initializer
+# (not per task); workers return only the small cropped frame.
+# ============================================================================
+_REFSTACK_STATE = {}
+
+
+def _refstack_init(I_simu_whole, crop_edge, order, mode):
+    # Runs once per worker process; stores the shared, read-only image + settings.
+    _REFSTACK_STATE['img']   = I_simu_whole
+    _REFSTACK_STATE['crop']  = crop_edge
+    _REFSTACK_STATE['order'] = order
+    _REFSTACK_STATE['mode']  = mode
+
+
+def _refstack_shift_one(task):
+    # task = (i, dy_px, dx_px). Returns (i, cropped_frame_float32).
+    i, dy_px, dx_px = task
+    img  = _REFSTACK_STATE['img']
+    c    = _REFSTACK_STATE['crop']
+    r0, r1, c0, c1 = int(c[0]), int(c[1]), int(c[2]), int(c[3])
+    if i == 0:
+        frame = img[r0:r1, c0:c1].copy()
+    else:
+        shifted = snd.shift(img, [dy_px, dx_px], order=_REFSTACK_STATE['order'], mode=_REFSTACK_STATE['mode'])
+        frame = shifted[r0:r1, c0:c1]
+    return i, np.asarray(frame, dtype=np.float32)
+
+
+def _refstack_worker_count(n_cores, n_scan, I_simu_whole, mem_budget_bytes):
+    # Cap workers by cores, number of scans, and an approximate memory budget so a
+    # low-RAM machine with many cores does not OOM (each worker holds its own copy
+    # of I_simu_whole). Dependency-free: uses psutil only if it happens to be
+    # installed, otherwise the fixed mem_budget_bytes.
+    try:
+        cores = _mp.cpu_count()
+    except Exception:
+        cores = 1
+    workers = max(1, min(int(n_cores), int(n_scan), int(cores)))
+
+    per_worker_bytes = 3 * int(getattr(I_simu_whole, 'nbytes', 0))  # spline prefilter + input + output
+    budget = int(mem_budget_bytes)
+    try:
+        import psutil  # optional; not required
+        budget = min(budget, int(0.5 * psutil.virtual_memory().available))
+    except Exception:
+        pass
+    if per_worker_bytes > 0:
+        mem_cap = max(1, budget // per_worker_bytes)
+        workers = max(1, min(workers, mem_cap))
+    return workers
 
 
 def _prep_for_xcorr(img, smooth_bg=0):
@@ -235,6 +297,11 @@ def execute_process_images_WSVT(**arguments):
     arguments["cal_half_window"]       = arguments.get("cal_half_window", 20)
     arguments["n_cores"]               = arguments.get("n_cores", 4)
     arguments["n_group"]               = arguments.get("n_group", 1)
+    # [REFSTACK PARALLEL] memory budget (bytes) capping the number of parallel
+    # reference-stack shift workers, so a low-RAM / shared machine does not OOM
+    # (each worker holds its own copy of I_simu_whole). Default 8 GB. The actual
+    # worker count is min(n_cores, n_scan, cpu_count, budget / per_worker_bytes).
+    arguments["refstack_mem_budget_bytes"] = arguments.get("refstack_mem_budget_bytes", 8 * 1024**3)
     arguments["use_wavelet"]           = arguments.get("use_wavelet", False)
     arguments["wavelet_lv_cut"]        = arguments.get("wavelet_lv_cut", 2)
     arguments["pyramid_level"]         = arguments.get("pyramid_level", 1)
@@ -751,27 +818,44 @@ def execute_process_images_WSVT(**arguments):
         # Position 0 is the reference position (first image), so shifts are relative to position 0
         ref_stack = np.zeros((n_scan, I_simu_cropped.shape[0], I_simu_cropped.shape[1]), dtype=np.float32)
 
+        # Precompute the (i, dy_px, dx_px) shift tasks (cheap). scipy.ndimage.shift
+        # takes [row_shift, col_shift] = [dy, dx].
+        shift_tasks = []
         for i in range(n_scan):
-            # Relative shift from position 0, projected to the detector plane (Modification 2)
             dx_m = (x_positions_m[i] - x_positions_m[0]) * mag_h
             dy_m = (y_positions_m[i] - y_positions_m[0]) * mag_v
-
-            # Convert to pixel shifts with sign convention
-            # Note: scipy.ndimage.shift takes [row_shift, col_shift] = [dy, dx]
             dx_px = args.sign_x * dx_m / args.p_x
             dy_px = args.sign_y * dy_m / args.p_x
-
-            if i == 0:
-                # No shift for the first position
-                ref_stack[i] = I_simu_cropped.copy()
-            else:
-                # Shift the full I_simu_whole first, then crop (more accurate at boundaries)
-                I_shifted = snd.shift(I_simu_whole, [dy_px, dx_px], order=3, mode='nearest')
-                ref_stack[i] = boundary_crop(I_shifted)
-
+            shift_tasks.append((i, dy_px, dx_px))
             if args.verbose and (i < 3 or i == n_scan - 1):
                 prColor('  Scan {}: projected dx={:.4f}mm, dy={:.4f}mm -> dx_px={:.2f}, dy_px={:.2f}'.format(
                     i, dx_m * 1e3, dy_m * 1e3, dx_px, dy_px), 'cyan')
+
+        # [REFSTACK PARALLEL] Decide worker count (capped by cores, n_scan, memory).
+        _refstack_workers = _refstack_worker_count(args.n_cores, n_scan, I_simu_whole,
+                                                   args.refstack_mem_budget_bytes)
+
+        if _refstack_workers > 1 and n_scan >= 4:
+            prColor('Shifting reference stack in parallel with {} workers...'.format(_refstack_workers), 'cyan')
+            try:
+                with concurrent.futures.ProcessPoolExecutor(
+                        max_workers=_refstack_workers,
+                        initializer=_refstack_init,
+                        initargs=(I_simu_whole, crop_edge, 3, 'nearest')) as executor:
+                    for i, frame in executor.map(_refstack_shift_one, shift_tasks):
+                        ref_stack[i] = frame
+            except Exception as _e:
+                # Robust fallback: if the process pool cannot be created/used
+                # (e.g. restricted environment), run the shifts serially.
+                prColor('  Parallel shift failed ({}); falling back to serial.'.format(_e), 'yellow')
+                for i, dy_px, dx_px in shift_tasks:
+                    if i == 0: ref_stack[i] = I_simu_cropped.copy()
+                    else:      ref_stack[i] = boundary_crop(snd.shift(I_simu_whole, [dy_px, dx_px], order=3, mode='nearest'))
+        else:
+            # Serial path (single core, few scans, or memory-limited): original behavior.
+            for i, dy_px, dx_px in shift_tasks:
+                if i == 0: ref_stack[i] = I_simu_cropped.copy()
+                else:      ref_stack[i] = boundary_crop(snd.shift(I_simu_whole, [dy_px, dx_px], order=3, mode='nearest'))
 
         # --- Crop and correct measured image stack ---
         prColor('Cropping measured image stack...', 'cyan')
